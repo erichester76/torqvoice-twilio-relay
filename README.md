@@ -26,20 +26,20 @@ The relay therefore:
 ## Architecture
 
 ```
-Twilio  --HTTPS-->  Caddy/TLS  -->  relay (:8080)
-                                      |  validate X-Twilio-Signature
-                                      |  persist SQLite (WAL, synchronous=FULL)
-                                      |  200 + empty TwiML  (or static voice TwiML)
-                                      v
-                                   queue.db
-                                      |
-                                      |  re-sign for TorqVoice public URL
-                                      v
-                                 TorqVoice
+Twilio  --HTTPS-->  Traefik (existing)  -->  relay (:8080 on the Traefik Docker network)
+                                              |  validate X-Twilio-Signature
+                                              |  persist SQLite (WAL, synchronous=FULL)
+                                              |  200 + empty TwiML  (or static voice TwiML)
+                                              v
+                                           queue.db
+                                              |
+                                              |  re-sign for TorqVoice public URL
+                                              v
+                                         TorqVoice
 ```
 
-1. Twilio calls `PUBLIC_BASE_URL` + the TorqVoice path.
-2. The relay rebuilds that URL from `PUBLIC_BASE_URL`, path, and the raw query string (fragments such as `#rc=1` are not part of the signature).
+1. Twilio calls `PUBLIC_BASE_URL` + the TorqVoice path. Traefik terminates TLS and forwards HTTP to the relay container.
+2. The relay rebuilds the signed URL from `PUBLIC_BASE_URL`, path, and the raw query string (fragments such as `#rc=1` are not part of the signature). It does **not** use the internal request URL, `Host`, or `X-Forwarded-*`. Those describe the hop from Traefik, not the URL Twilio signed.
 3. After a valid signature, the full request is written to SQLite **before** the HTTP response. A crash after the 200 still leaves the row on disk.
 4. Twilio gets empty TwiML (messaging) or a static TwiML document (inbound voice) without waiting on TorqVoice.
 5. Workers POST the original method, path, query, and raw body to `TORQVOICE_BASE_URL`. Success is any 2xx. Failures retry forever with exponential backoff and full jitter, capped at `BACKOFF_MAX`.
@@ -102,28 +102,73 @@ For `POST`/`GET` `/api/webhooks/voice/twilio` and `/api/webhooks/voice/twilio/fa
 
 Point the Twilio number's voice URL at the relay, and set the recording status callback to `https://relay.example.com/api/webhooks/voice/twilio/recording` if you want those events queued.
 
-## Run on a VPS
+## Run on a VPS behind Traefik
 
-Needs Docker and a DNS name. Twilio requires HTTPS with a publicly trusted certificate.
+The relay does not publish host ports. Traefik, already running on the VPS, terminates TLS and routes `RELAY_HOSTNAME` to the container on the shared Docker network.
+
+Confirm the Traefik network, HTTPS entrypoint, and certificate resolver names:
+
+```bash
+docker network ls
+docker inspect <traefik-container> --format '{{json .NetworkSettings.Networks}}'
+```
+
+Point DNS for the relay hostname at the VPS. Then:
 
 ```bash
 git clone <this-repo> /opt/torqvoice-twilio-relay
 cd /opt/torqvoice-twilio-relay
 cp .env.example .env
-# edit PUBLIC_BASE_URL, TORQVOICE_*, TWILIO_AUTH_TOKEN, ADMIN_TOKEN
+```
+
+Example `.env` (replace names with the ones from the existing Traefik install):
+
+```bash
+PUBLIC_BASE_URL=https://relay.example.com
+RELAY_HOSTNAME=relay.example.com
+TRAEFIK_NETWORK=traefik
+TRAEFIK_ENTRYPOINT=websecure
+TRAEFIK_CERTRESOLVER=letsencrypt
+
+TORQVOICE_BASE_URL=http://host.docker.internal:3000
+TORQVOICE_PUBLIC_URL=https://torqvoice.example.com
+TWILIO_AUTH_TOKEN=replace-me
+ADMIN_TOKEN=replace-me-with-a-long-random-string
+```
+
+`PUBLIC_BASE_URL` must be the exact HTTPS origin Twilio will call. If Traefik's network is named `proxy`, set `TRAEFIK_NETWORK=proxy`. If the entrypoint is `https` or the resolver is `le`, set those instead of `websecure` / `letsencrypt`.
+
+```bash
 docker compose up -d --build
-curl -sS http://127.0.0.1:8080/healthz
+docker compose exec relay wget -qO- http://127.0.0.1:8080/healthz
 ```
 
-Put Caddy (or nginx) in front for TLS. Example Caddyfile:
+Compose attaches the relay to the external network `${TRAEFIK_NETWORK:-traefik}` and sets these Traefik labels (v2 and v3):
 
-```
-relay.example.com {
-	reverse_proxy 127.0.0.1:8080
-}
-```
+| Label | Value |
+| --- | --- |
+| `traefik.enable` | `true` |
+| `traefik.docker.network` | `${TRAEFIK_NETWORK:-traefik}` |
+| `traefik.http.routers.torqvoice-twilio-relay.rule` | `Host(\`${RELAY_HOSTNAME}\`)` |
+| `traefik.http.routers.torqvoice-twilio-relay.entrypoints` | `${TRAEFIK_ENTRYPOINT:-websecure}` |
+| `traefik.http.routers.torqvoice-twilio-relay.tls` | `true` |
+| `traefik.http.routers.torqvoice-twilio-relay.tls.certresolver` | `${TRAEFIK_CERTRESOLVER:-letsencrypt}` |
+| `traefik.http.services.torqvoice-twilio-relay.loadbalancer.server.port` | `8080` |
 
-Caddy obtains a Let's Encrypt certificate automatically. Leave the relay bound to localhost if Caddy is on the same host (`ports: ["127.0.0.1:8080:8080"]`).
+Admin routes stay protected by `ADMIN_TOKEN`. To also restrict `/admin` at Traefik, add an IP allowlist middleware. Traefik v3 uses `ipallowlist`; Traefik v2 uses `ipwhitelist`:
+
+```yaml
+# Optional extra labels on the relay service. Give /admin its own router so
+# Twilio webhooks stay public.
+- traefik.http.middlewares.torqvoice-twilio-relay-admin.ipallowlist.sourcerange=203.0.113.10/32
+- traefik.http.routers.torqvoice-twilio-relay-admin.rule=Host(`${RELAY_HOSTNAME}`) && PathPrefix(`/admin`)
+- traefik.http.routers.torqvoice-twilio-relay-admin.entrypoints=${TRAEFIK_ENTRYPOINT:-websecure}
+- traefik.http.routers.torqvoice-twilio-relay-admin.tls=true
+- traefik.http.routers.torqvoice-twilio-relay-admin.tls.certresolver=${TRAEFIK_CERTRESOLVER:-letsencrypt}
+- traefik.http.routers.torqvoice-twilio-relay-admin.middlewares=torqvoice-twilio-relay-admin
+- traefik.http.routers.torqvoice-twilio-relay-admin.service=torqvoice-twilio-relay
+- traefik.http.routers.torqvoice-twilio-relay-admin.priority=100
+```
 
 Data lives in the `relay-data` volume (`/data/queue.db`). Back that volume up. Losing it loses undelivered webhooks.
 
@@ -175,12 +220,16 @@ extra_hosts:
 
 | Variable | Required | Default | Meaning |
 | --- | --- | --- | --- |
-| `PUBLIC_BASE_URL` | yes | | Origin Twilio calls, no trailing slash |
+| `PUBLIC_BASE_URL` | yes | | HTTPS origin Twilio calls, no trailing slash. Used for signature checks behind Traefik. |
+| `RELAY_HOSTNAME` | yes for Traefik | `relay.example.com` | Host() rule Traefik matches |
+| `TRAEFIK_NETWORK` | no | `traefik` | Existing external Docker network Traefik uses |
+| `TRAEFIK_ENTRYPOINT` | no | `websecure` | Traefik HTTPS entrypoint name |
+| `TRAEFIK_CERTRESOLVER` | no | `letsencrypt` | Traefik certificate resolver name |
 | `TORQVOICE_BASE_URL` | yes | | Where the relay POSTs |
 | `TORQVOICE_PUBLIC_URL` | yes* | `TORQVOICE_BASE_URL` | Origin used when re-signing; must match TorqVoice `NEXT_PUBLIC_APP_URL` |
 | `TWILIO_AUTH_TOKEN` | yes | | Twilio Auth Token |
 | `ADMIN_TOKEN` | yes | | Bearer token for admin routes |
-| `LISTEN_ADDR` | no | `:8080` | Bind address |
+| `LISTEN_ADDR` | no | `0.0.0.0:8080` | Bind address. Keep IPv4 so Traefik can reach the container. |
 | `DATA_DIR` | no | `./data` (`/data` in Docker) | SQLite directory |
 | `VOICE_TWIML_FILE` | no | built-in voicemail TwiML | Immediate voice response |
 | `FORWARD_TIMEOUT` | no | `15s` | Per-attempt HTTP timeout to TorqVoice |
@@ -209,10 +258,10 @@ Admin (header `Authorization: Bearer $ADMIN_TOKEN`):
 
 CLI (same token):
 
+The relay is not published on the host. Run the CLI inside the container, or call the public HTTPS URL with the admin token:
+
 ```bash
-export RELAY_URL=http://127.0.0.1:8080 ADMIN_TOKEN=...
 docker compose exec relay relayctl stats
-# or, from the image:
 # relayctl list pending
 # relayctl retry 12
 # relayctl purge 12

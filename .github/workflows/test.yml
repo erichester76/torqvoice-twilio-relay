@@ -15,3 +15,15 @@ jobs:
           go-version-file: go.mod
       - run: go test ./...
       - run: cp .env.example .env && docker compose build
+      - name: Start relay on an external Traefik network
+        run: |
+          docker network create traefik
+          docker compose up -d
+          for i in $(seq 1 20); do
+            if docker compose exec -T relay wget -qO- http://127.0.0.1:8080/healthz; then
+              exit 0
+            fi
+            sleep 1
+          done
+          docker compose logs
+          exit 1

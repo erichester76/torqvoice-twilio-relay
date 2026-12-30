@@ -138,6 +138,9 @@ func (s *Server) handleWebhook(w http.ResponseWriter, r *http.Request) {
 		form = r.URL.Query()
 	}
 
+	// Twilio signed the public HTTPS URL configured in the console. Behind
+	// Traefik the process sees http://<container>:8080, so never rebuild the
+	// signed URL from r.Host, r.TLS, or X-Forwarded-* headers.
 	publicURL := signedURL(s.cfg.PublicBaseURL, r.URL.Path, r.URL.RawQuery)
 	sig := r.Header.Get("X-Twilio-Signature")
 	params := form

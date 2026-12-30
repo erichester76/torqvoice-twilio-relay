@@ -53,7 +53,7 @@ type Config struct {
 
 func Load() (Config, error) {
 	c := Config{
-		ListenAddr:         env("LISTEN_ADDR", ":8080"),
+		ListenAddr:         env("LISTEN_ADDR", "0.0.0.0:8080"),
 		PublicBaseURL:      strings.TrimRight(os.Getenv("PUBLIC_BASE_URL"), "/"),
 		TorqVoiceBaseURL:   strings.TrimRight(os.Getenv("TORQVOICE_BASE_URL"), "/"),
 		TorqVoicePublicURL: strings.TrimRight(env("TORQVOICE_PUBLIC_URL", os.Getenv("TORQVOICE_BASE_URL")), "/"),

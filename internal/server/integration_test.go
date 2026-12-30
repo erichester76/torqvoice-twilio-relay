@@ -288,3 +288,56 @@ func TestVoiceReturnsStaticTwiMLWithoutWaiting(t *testing.T) {
 		t.Fatalf("status %d body %s", resp.StatusCode, body)
 	}
 }
+
+func TestSignatureUsesPublicBaseURLBehindProxy(t *testing.T) {
+	store, err := queue.Open(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+	cfg := config.Config{
+		PublicBaseURL:      "https://relay.example.com",
+		TorqVoiceBaseURL:   "http://127.0.0.1:9",
+		TorqVoicePublicURL: "https://torqvoice.example.com",
+		TwilioAuthToken:    "token",
+		AdminToken:         "admin",
+		ForwardVoice:       false,
+		ForwardStatus:      false,
+		MaxBodyBytes:       1 << 20,
+		Workers:            1,
+	}
+	srv, err := New(cfg, store, slog.New(slog.NewTextHandler(io.Discard, nil)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	relay := httptest.NewServer(srv.Handler())
+	defer relay.Close()
+
+	form := url.Values{"From": {"+1555"}, "Body": {"hi"}, "MessageSid": {"SMproxy"}}
+	path := "/api/webhooks/sms/twilio?org_secret=demo"
+	publicSig := sign.Signature("token", "https://relay.example.com"+path, form)
+	internalSig := sign.Signature("token", relay.URL+path, form)
+
+	post := func(sig string) int {
+		req, _ := http.NewRequest(http.MethodPost, relay.URL+path, strings.NewReader(form.Encode()))
+		req.Host = "relay:8080"
+		req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+		req.Header.Set("X-Twilio-Signature", sig)
+		req.Header.Set("X-Forwarded-Proto", "https")
+		req.Header.Set("X-Forwarded-Host", "evil.example")
+		req.Header.Set("X-Forwarded-For", "203.0.113.9")
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		resp.Body.Close()
+		return resp.StatusCode
+	}
+
+	if got := post(internalSig); got != http.StatusForbidden {
+		t.Fatalf("signature over the internal proxy URL must fail, got %d", got)
+	}
+	if got := post(publicSig); got != http.StatusOK {
+		t.Fatalf("signature over PUBLIC_BASE_URL must succeed behind a proxy, got %d", got)
+	}
+}

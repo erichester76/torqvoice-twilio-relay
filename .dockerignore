@@ -4,4 +4,3 @@ data
 *.db
 .env
 README.md
-Caddyfile.example

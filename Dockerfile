@@ -15,7 +15,7 @@ COPY testdata/voice-voicemail.xml /etc/relay/voice-voicemail.xml
 RUN mkdir -p /data && chown relay:relay /data
 USER relay
 ENV DATA_DIR=/data \
-    LISTEN_ADDR=:8080 \
+    LISTEN_ADDR=0.0.0.0:8080 \
     VOICE_TWIML_FILE=/etc/relay/voice-voicemail.xml
 EXPOSE 8080
 VOLUME ["/data"]
